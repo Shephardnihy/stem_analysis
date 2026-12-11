@@ -4,10 +4,14 @@ import colorcet as cc
 from matplotlib_scalebar.scalebar import ScaleBar
 from matplotlib.widgets import Button, Slider, RangeSlider
 from skimage.filters import window
+from pathlib import Path
+
+NATURE_STYLE = str(Path(__file__).with_name("nature.mplstyle"))
 
 
 # Active
-def PlotImage(fig, image, dr, norm = 'linear', cmap = 'gray', vmin= None,  vmax = None, interpolation = 'none', unit = 'nm', dimension = 'real-space', sbar_length = None):
+def PlotImage(fig, image, dr, norm = 'linear', cmap = 'gray', vmin= None,  vmax = None, interpolation = 'none', unit = 'nm', dimension = 'real-space', sbar_length = None,
+              sbar_orientation = 'auto', sbar_space = 0.1, sbar_pad = 0.015, sbar_height = 0.015, fontsize = None):
     """
     Plotting 2D image with scalebar
 
@@ -37,62 +41,136 @@ def PlotImage(fig, image, dr, norm = 'linear', cmap = 'gray', vmin= None,  vmax 
     dimension : str, optional
         'real-space' or 'reciprocal-space'. Determines the scalebar labeling. Default is 'real-space'.
     
+    sbar_length : float, optional
+        Scalebar length in `unit`. Default is None, which picks a "nice"
+        value (1, 2 or 5 x 10^n) close to 25% of the image side the bar runs along.
+    sbar_orientation : {'auto', 'horizontal', 'vertical'}, optional
+        'horizontal' puts the bar below the image (right-aligned);
+        'vertical' puts it to the right of the image (bottom-aligned).
+        'auto' (default) runs the bar along the image's long side:
+        vertical if the image is taller than wide, otherwise horizontal.
+    sbar_space : float, optional
+        Fraction of the figure reserved for the scalebar and its label:
+        figure height below the image (horizontal) or figure width to its
+        right (vertical). Default is 0.1.
+    sbar_pad : float, optional
+        Gap between the image and the scalebar, as a fraction of the figure
+        height (horizontal) or width (vertical). Default is 0.015.
+    sbar_height : float, optional
+        Scalebar thickness, as a fraction of the figure height (horizontal)
+        or width (vertical). Default is 0.015.
+    fontsize : float, optional
+        Label font size. Default is None, which uses the nature.mplstyle size.
+
     Returns
     -------
-    None
-        The function displays the image with a scalebar and does not return any value.
+    matplotlib.axes.Axes
+        The axes holding the image.
+
+    Notes
+    -----
+    The image axes is sized to exactly match the image aspect ratio, so the
+    scalebar can be laid out in figure-fraction coordinates (fig.transFigure)
+    independent of how rectangular the image is.
     """
-    fig_ax = fig.add_axes([0.1, 0.1, 0.9, 0.9])
-    sbar_ax = fig.add_axes([0.1, 0.05, 0.9, 0.05])
+    with plt.style.context(NATURE_STYLE):
+        if vmin is None:
+            vmin = image.min()
+        if vmax is None:
+            vmax = image.max()
 
-    if vmin is None:
-        vmin = image.min()
-    if vmax is None:
-        vmax = image.max()
+        y_range, x_range = image.shape[:2]
 
-    x_range = image.shape[1]
-    y_range = image.shape[0]
-    
-    fig_ax.imshow(image, norm = norm, cmap = cmap, vmin = vmin, vmax = vmax, interpolation = interpolation)
+        if sbar_orientation == 'auto':
+            sbar_orientation = 'vertical' if y_range > x_range else 'horizontal'
+        if sbar_orientation not in ('horizontal', 'vertical'):
+            raise ValueError("sbar_orientation must be 'auto', 'horizontal' or 'vertical'")
+        vertical = sbar_orientation == 'vertical'
 
-    if sbar_length is not None:
-        sbar_width = sbar_length / (dr * x_range)
-    else:
-        sbar_width = 0.25
+        # --- Fit the image box into the figure, leaving a strip for the scalebar ---
+        # Horizontal bar: strip along the bottom. Vertical bar: strip along the right.
+        fig_w, fig_h = fig.get_size_inches()
+        if vertical:
+            avail_w, avail_h = 1 - sbar_space, 1.0
+        else:
+            avail_w, avail_h = 1.0, 1 - sbar_space
+        img_aspect = y_range / x_range              # height / width in pixels
+        ax_w = avail_w                              # try full available width first
+        ax_h = ax_w * fig_w * img_aspect / fig_h    # matching height in figure fraction
+        if ax_h > avail_h:                          # too tall: shrink to fit height
+            ax_h = avail_h
+            ax_w = ax_h * fig_h / (img_aspect * fig_w)
+        # Centre the (image + scalebar strip) block in the figure
+        if vertical:
+            ax_x0 = (1 - ax_w - sbar_space) / 2
+            ax_y0 = (1 - ax_h) / 2
+        else:
+            ax_x0 = (1 - ax_w) / 2
+            ax_y0 = (1 - ax_h - sbar_space) / 2 + sbar_space
 
-    sbar = plt.Rectangle(
-        (1 - sbar_width ,-0.03),
-        sbar_width,
-        0.02,
-        color='k',
-        transform = fig_ax.transAxes,
-        clip_on = False,
-        linewidth = 0
-    )
+        fig_ax = fig.add_axes([ax_x0, ax_y0, ax_w, ax_h])
+        fig_ax.imshow(image, norm = norm, cmap = cmap, vmin = vmin, vmax = vmax,
+                      interpolation = interpolation, aspect = 'equal')
+        fig_ax.axis("off")
 
-    if dimension == 'real-space':
-        scale = plt.Text(
-            1 - sbar_width/2 ,-0.03-0.05, fr"{sbar_width*dr*x_range:.0f} {unit}",
-            horizontalalignment = 'center',
-            transform = fig_ax.transAxes,
+        # --- Scalebar, all in figure-fraction coordinates ---
+        n_pix = y_range if vertical else x_range       # pixels along the bar direction
+        if sbar_length is None:
+            sbar_length = _nice_length(0.25 * dr * n_pix)
+        label_unit = unit if dimension == 'real-space' else fr"{unit}$^{{-1}}$"
+        label = f"{sbar_length:g} {label_unit}"
+
+        if vertical:
+            # Bar to the right of the image, bottom-aligned; pad/thickness are
+            # fractions of the figure width.
+            sbar_len = sbar_length / (dr * n_pix) * ax_h   # figure fraction of height
+            sbar_x0 = ax_x0 + ax_w + sbar_pad
+            sbar_y0 = ax_y0
+            rect = (sbar_x0, sbar_y0), sbar_height, sbar_len
+            text_kw = dict(
+                x = sbar_x0 + sbar_height + sbar_pad / 2,
+                y = sbar_y0 + sbar_len / 2,
+                rotation = 90,
+                horizontalalignment = 'left',
+                verticalalignment = 'center',
+            )
+        else:
+            # Bar below the image, right-aligned; pad/thickness are fractions
+            # of the figure height.
+            sbar_len = sbar_length / (dr * n_pix) * ax_w   # figure fraction of width
+            sbar_x0 = ax_x0 + ax_w - sbar_len
+            sbar_y0 = ax_y0 - sbar_pad - sbar_height
+            rect = (sbar_x0, sbar_y0), sbar_len, sbar_height
+            text_kw = dict(
+                x = sbar_x0 + sbar_len / 2,
+                y = sbar_y0 - sbar_pad / 2,
+                horizontalalignment = 'center',
+                verticalalignment = 'top',
+            )
+
+        fig.add_artist(plt.Rectangle(
+            *rect,
+            color = 'k',
+            transform = fig.transFigure,
             clip_on = False,
-            fontsize = 12
-        )
-    else:
-        scale = plt.Text(
-            1 - sbar_width/2 ,-0.03-0.07, fr"{sbar_width*dr*x_range:.0f} {unit}$^{{-1}}$",
-            horizontalalignment = 'center',
-            transform = fig_ax.transAxes,
-            clip_on = False,
-            fontsize = 12
-        )
-    fig_ax.add_artist(scale)
-    sbar_ax.add_patch(sbar)
+            linewidth = 0,
+        ))
+        fig.text(s = label, transform = fig.transFigure, fontsize = fontsize, **text_kw)
 
-    fig_ax.axis("off")
-    sbar_ax.axis("off")
     plt.show()
     return fig_ax
+
+
+def _nice_length(x):
+    """Round x down to the nearest 1, 2 or 5 x 10^n."""
+    if x <= 0:
+        return x
+    exp = np.floor(np.log10(x))
+    base = 10 ** exp
+    for m in (5, 2, 1):
+        if m * base <= x:
+            return float(m * base)
+    return float(base)
 
 
 
