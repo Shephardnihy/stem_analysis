@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Micrograph viewer</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px system-ui, sans-serif; background: #1b1b1f; color: #ddd; display: flex; height: 100vh; }
+  #ana { width: clamp(220px, 22vw, 320px); flex: none; padding: 10px; display: flex; flex-direction: column; gap: 8px; border-right: 1px solid #333; overflow-y: auto; }
+  #ana h3 { margin: 0; font-size: 13px; letter-spacing: .05em; text-transform: uppercase; color: #9ab; }
+  .card { border: 1px solid #3a3a42; border-radius: 6px; background: #22222a; margin-bottom: 6px; }
+  .card .hd { display: flex; align-items: center; gap: 5px; padding: 5px 6px; }
+  .card .hd .nm { flex: 1; cursor: pointer; user-select: none; }
+  .card .hd button { padding: 0 5px; }
+  .card .bd { padding: 4px 8px 8px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; align-items: center; }
+  .card .bd input[type=number], .card .bd input[type=text], .card .bd select { width: 100%; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #666; flex: none; }
+  .dot.running { background: #fc4; animation: pulse 0.8s infinite alternate; }
+  .dot.done { background: #5c8; } .dot.error { background: #f55; } .dot.skipped { background: #444; }
+  @keyframes pulse { to { opacity: .3; } }
+  #saveBox { margin-top: auto; padding-top: 10px; border-top: 1px solid #333; display: flex; flex-direction: column; gap: 6px; }
+  #saveBox h3 { margin: 0; }
+  .keep { font-size: 12px; color: #9ab; display: flex; align-items: center; gap: 3px; }
+  .errmsg { grid-column: 1 / -1; color: #f88; font-size: 12px; word-break: break-word; }
+  #main { flex: 1; position: relative; min-width: 0; }
+  #view { width: 100%; height: 100%; display: block; background: #000; cursor: grab; }
+  #view.drag { cursor: grabbing; }
+  #side { width: clamp(240px, 22vw, 340px); flex: none; padding: 12px; display: flex; flex-direction: column; gap: 10px; border-left: 1px solid #333; }
+  #side { overflow-y: auto; }
+  #calib { margin-top: auto; padding-top: 10px; border-top: 1px solid #333; display: flex; flex-direction: column; gap: 6px; }
+  #calib h3 { margin: 0; font-size: 13px; letter-spacing: .05em; text-transform: uppercase; color: #9ab; }
+  #calib input[type=number], #calib input[type=text] { width: 110px; }
+  @media (max-width: 900px) {
+    body { flex-direction: column; height: auto; min-height: 100vh; }
+    #main { order: -1; flex: none; height: 65vh; width: 100%; }
+    #ana, #side { width: 100%; border: 0; border-top: 1px solid #333; max-height: none; }
+  }
+  #hist { width: 100%; height: 140px; background: #111; touch-action: none; cursor: ew-resize; }
+  #status { position: absolute; left: 0; bottom: 0; padding: 3px 8px; background: #000a; font-variant-numeric: tabular-nums; }
+  #err { color: #f77; }
+  #drop { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; background: #000c; font-size: 20px; pointer-events: none; }
+  button, select, input { font: inherit; background: #2a2a30; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 3px 6px; }
+  button { cursor: pointer; }
+  input[type=number] { width: 100px; }
+  .row { display: flex; gap: 6px; align-items: center; }
+  .row label { flex: 1; }
+</style>
+</head>
+<body>
+<div id="ana">
+  <h3>Analysis</h3>
+  <div class="row"><select id="addOp" style="flex:1"><option value="">+ Add step…</option></select></div>
+  <div id="steps"></div>
+  <div class="row"><label><input type="checkbox" id="showOrig"> Show original</label></div>
+  <div id="runState" style="color:#9ab"></div>
+  <div id="saveBox">
+    <h3>Save</h3>
+    <div class="row"><label><input type="checkbox" id="saveAll"> Save all intermediate results</label></div>
+    <label for="savePath" style="font-size:12px;color:#9ab">Save to</label>
+    <div class="row"><input type="text" id="savePath" style="flex:1;min-width:0" spellcheck="false" title="Full path of the .h5 file to write"><button id="browseBtn" title="Choose location">Browse…</button></div>
+    <div class="row"><button id="exportBtn" style="flex:1">Export result (.h5)</button></div>
+    <div class="row"><button id="savePipe" style="flex:1">Save pipeline</button><button id="loadPipe" style="flex:1">Load pipeline</button>
+      <input type="file" id="pipeFile" accept=".json,.h5,.hdf5" hidden></div>
+    <div id="saveMsg" style="font-size:12px;word-break:break-all"></div>
+  </div>
+</div>
+<div id="main">
+  <canvas id="view"></canvas>
+  <div id="status">Open a file or drop it here</div>
+  <div id="drop">Drop micrograph</div>
+</div>
+<div id="side">
+  <div class="row"><button id="openBtn">Open file…</button><input type="file" id="file" hidden></div>
+  <div id="meta"></div>
+  <div id="err"></div>
+  <div id="frameRow" class="row" hidden><label>Frame <span id="frameLbl">0</span></label><input type="range" id="frame" min="0" value="0" style="flex:3"></div>
+  <canvas id="hist"></canvas>
+  <div class="row"><label>Min</label><input type="number" id="lo" step="any"></div>
+  <div class="row"><label>Max</label><input type="number" id="hi" step="any"></div>
+  <div class="row"><button id="auto">Auto (1–99.5%)</button><button id="full">Full</button></div>
+  <div class="row"><label>Colormap</label><select id="cmap"><option>gray</option><option>inferno</option><option>viridis</option></select></div>
+  <div class="row"><label><input type="checkbox" id="log"> Log histogram</label><button id="fit">Reset view</button></div>
+  <div id="calib">
+    <h3>Calibration</h3>
+    <div class="row"><label>Pixel size x</label><input type="number" id="cx" step="any" min="0"></div>
+    <div class="row"><label>Pixel size y</label><input type="number" id="cy" step="any" min="0"></div>
+    <div class="row"><label><input type="checkbox" id="csq" checked> Square pixels</label></div>
+    <div class="row"><label>Unit</label><input type="text" id="cu" list="units" placeholder="px"></div>
+    <datalist id="units"><option>nm</option><option>Å</option><option>µm</option><option>mm</option><option>mrad</option><option>1/nm</option><option>1/Å</option></datalist>
+    <div class="row"><label><input type="checkbox" id="sbShow" checked> Scale bar</label>
+      <select id="sbPos"><option value="br">bottom right</option><option value="bl">bottom left</option><option value="tr">top right</option><option value="tl">top left</option></select></div>
+    <div class="row"><button id="cReset">Reset to file values</button></div>
+    <div id="cMsg" style="color:#f88;font-size:12px"></div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const view = $('view'), vctx = view.getContext('2d');
+const hist = $('hist'), hctx = hist.getContext('2d');
+const off = document.createElement('canvas'), octx = off.getContext('2d');
+
+let info = null, origInfo = null, resInfo = null, stage = 'result', curFrame = 0;
+let data = null, lo = 0, hi = 1, dmin = 0, dmax = 1;
+let counts = null, NB = 256, sorted = null;
+let scale = 1, tx = 0, ty = 0;  // view transform: screen = img * scale + t
+
+// ---- colormaps (256-entry LUTs from a few anchor colours)
+const ANCHORS = {
+  gray: [[0,0,0],[255,255,255]],
+  inferno: [[0,0,4],[87,16,110],[188,55,84],[249,142,9],[252,255,164]],
+  viridis: [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]],
+};
+function lut(name) {
+  const a = ANCHORS[name], out = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255 * (a.length - 1), k = Math.min(Math.floor(t), a.length - 2), f = t - k;
+    for (let c = 0; c < 3; c++) out[i*3+c] = a[k][c] + (a[k+1][c] - a[k][c]) * f;
+  }
+  return out;
+}
+let LUT = lut('gray');
+
+// ---- loading
+async function openFile(f) {
+  $('err').textContent = '';
+  const fd = new FormData(); fd.append('file', f);
+  const r = await fetch('/api/open', { method: 'POST', body: fd });
+  const j = await r.json();
+  if (!r.ok) { $('err').textContent = j.error; return; }
+  await setDataset(j);
+}
+async function setDataset(j) {
+  // j is the dataset's current (result) info; the server may already hold a pipeline for it (e.g. after a reload)
+  fileCalib = { scale: (j.file_scale || j.scale).slice(), units: (j.file_units || j.units).slice() };
+  const [oi, pl, st] = await Promise.all([
+    fetch(`/api/info/${j.id}?stage=original`).then(r => r.json()),
+    fetch(`/api/pipeline/${j.id}`).then(r => r.json()),
+    fetch(`/api/status/${j.id}`).then(r => r.json())]);
+  origInfo = oi; resInfo = st.info || j; stage = 'result'; $('showOrig').checked = false;
+  steps = (pl.steps || []).map(s => ({ ...s, open: false })); stepStatus = st.steps || [];
+  lastVersion = st.version; renderSteps();
+  $('runState').textContent = !steps.length ? '' : st.running ? 'Running…' : stepStatus.some(s => s.state === 'error') ? 'Finished with an error' : 'Up to date';
+  if (st.running) startPolling();
+  $('savePath').value = ''; refreshDefaultPath(j.id);
+  info = null; applyInfo(resInfo); syncCalib();
+  curFrame = 0; $('frame').value = 0; $('frameLbl').textContent = 0;
+  await loadFrame(0);
+  autoRange(); fitView();
+}
+function applyInfo(j) {
+  const resized = !info || j.nx !== info.nx || j.ny !== info.ny;
+  info = j; off.width = j.nx; off.height = j.ny;
+  $('meta').textContent = `${j.name} — ${j.nx}×${j.ny}, ${j.dtype}` + (j.frames > 1 ? `, ${j.frames} frames` : '');
+  $('frameRow').hidden = j.frames <= 1; $('frame').max = j.frames - 1;
+  curFrame = Math.min(curFrame, j.frames - 1); $('frame').value = curFrame; $('frameLbl').textContent = curFrame;
+  return resized;
+}
+let reqSeq = 0;
+async function loadFrame(n) {
+  const my = ++reqSeq;
+  curFrame = n;
+  const buf = await (await fetch(`/api/data/${info.id}?frame=${n}&stage=${stage}&v=${lastVersion}`)).arrayBuffer();
+  if (my !== reqSeq) return;  // a newer frame was requested; drop stale response
+  data = new Float32Array(buf);
+  dmin = info.min; dmax = info.max;  // fixed axis across frames so the window stays comparable
+  sorted = null;
+  computeHist(); applyWindow();
+}
+function percentile(p) {
+  if (!sorted) sorted = Float32Array.from(data).sort();
+  return sorted[Math.min(sorted.length - 1, Math.floor(p / 100 * sorted.length))];
+}
+
+// ---- histogram
+function computeHist() {
+  counts = new Float64Array(NB);
+  const w = (dmax - dmin) || 1;
+  for (const v of data) counts[Math.min(NB - 1, Math.max(0, Math.floor((v - dmin) / w * NB)))]++;
+}
+const x2v = x => dmin + x / hist.width * (dmax - dmin);
+const v2x = v => (v - dmin) / ((dmax - dmin) || 1) * hist.width;
+function drawHist() {
+  const W = hist.width = hist.clientWidth, H = hist.height = hist.clientHeight;
+  hctx.clearRect(0, 0, W, H);
+  if (!counts) return;
+  const f = $('log').checked ? Math.log1p : (x => x);
+  const mx = Math.max(...Array.from(counts, f)) || 1;
+  hctx.fillStyle = '#789';
+  for (let i = 0; i < NB; i++) {
+    const h = f(counts[i]) / mx * (H - 4);
+    hctx.fillRect(i / NB * W, H - h, Math.ceil(W / NB), h);
+  }
+  const a = v2x(lo), b = v2x(hi);
+  hctx.fillStyle = '#0006'; hctx.fillRect(0, 0, a, H); hctx.fillRect(b, 0, W - b, H);
+  hctx.fillStyle = '#fc4'; hctx.fillRect(a - 1, 0, 2, H); hctx.fillRect(b - 1, 0, 2, H);
+}
+let dragH = null;
+hist.addEventListener('pointerdown', e => {
+  if (!data) return;
+  const x = e.offsetX; dragH = Math.abs(x - v2x(lo)) < Math.abs(x - v2x(hi)) ? 'lo' : 'hi';
+  hist.setPointerCapture(e.pointerId); moveH(e);
+});
+hist.addEventListener('pointermove', e => { if (dragH) moveH(e); });
+hist.addEventListener('pointerup', () => dragH = null);
+function moveH(e) {
+  const v = x2v(Math.max(0, Math.min(hist.width, e.offsetX)));
+  if (dragH === 'lo') lo = Math.min(v, hi); else hi = Math.max(v, lo);
+  applyWindow();
+}
+
+// ---- intensity window -> offscreen image
+let pending = false;
+function applyWindow() { if (!pending) { pending = true; requestAnimationFrame(() => { pending = false; remap(); }); } }
+function remap() {
+  if (!data) return;
+  $('lo').value = +lo.toPrecision(6); $('hi').value = +hi.toPrecision(6);
+  const img = octx.createImageData(info.nx, info.ny), px = img.data, k = 255 / ((hi - lo) || 1);
+  for (let i = 0; i < data.length; i++) {
+    const t = Math.max(0, Math.min(255, Math.round((data[i] - lo) * k))) * 3;
+    px[i*4] = LUT[t]; px[i*4+1] = LUT[t+1]; px[i*4+2] = LUT[t+2]; px[i*4+3] = 255;
+  }
+  octx.putImageData(img, 0, 0);
+  drawHist(); draw();
+}
+function autoRange() { lo = percentile(1); hi = percentile(99.5); if (hi <= lo) { lo = dmin; hi = dmax; } applyWindow(); }
+
+// ---- view / pan / zoom
+// scale/tx/ty are in CSS pixels; the canvas backing store is dpr times larger for crisp rendering
+let dpr = 1, cssW = 0, cssH = 0, fitted = true;
+function resize() {
+  const nw = view.clientWidth, nh = view.clientHeight;
+  if (!nw || !nh) return;
+  dpr = window.devicePixelRatio || 1;
+  if (info && !fitted && cssW) { tx += (nw - cssW) / 2; ty += (nh - cssH) / 2; }  // keep zoomed view centred
+  cssW = nw; cssH = nh;
+  view.width = Math.round(nw * dpr); view.height = Math.round(nh * dpr);
+  if (info && fitted) fitView(); else draw();
+}
+function fitView() {
+  if (!info) return;
+  fitted = true;
+  scale = Math.min(cssW / info.nx, cssH / info.ny) * 0.95;
+  tx = (cssW - info.nx * scale) / 2; ty = (cssH - info.ny * scale) / 2; draw();
+}
+function draw() {
+  vctx.setTransform(1, 0, 0, 1, 0, 0); vctx.clearRect(0, 0, view.width, view.height);
+  if (!info) return;
+  vctx.imageSmoothingEnabled = scale * dpr < 1;
+  vctx.setTransform(scale * dpr, 0, 0, scale * dpr, tx * dpr, ty * dpr); vctx.drawImage(off, 0, 0);
+  vctx.setTransform(dpr, 0, 0, dpr, 0, 0); drawScaleBar();
+}
+function niceLen(x) {
+  const p = Math.pow(10, Math.floor(Math.log10(x))), m = x / p;
+  return (m >= 5 ? 5 : m >= 2 ? 2 : 1) * p;
+}
+function drawScaleBar() {
+  if (!$('sbShow').checked || !info) return;
+  const px = info.scale[1] || 1, unit = (info.units[1] || '').trim() || 'px';
+  const target = Math.min(180, cssW * 0.25);          // aim for ~180 screen px
+  const len = niceLen(target / scale * px);                  // physical length
+  const w = len / px * scale;                                // screen px
+  const lab = `${+len.toPrecision(3)} ${unit}`;
+  const pos = $('sbPos').value, m = 20;
+  const x = pos.endsWith('r') ? cssW - m - w : m;
+  const y = pos.startsWith('b') ? cssH - m - 26 : m + 22;
+  vctx.font = '600 14px system-ui, sans-serif'; vctx.textAlign = 'center';
+  vctx.lineWidth = 4; vctx.strokeStyle = '#000'; vctx.fillStyle = '#fff'; vctx.lineJoin = 'round';
+  vctx.strokeRect(x, y, w, 0.001); vctx.fillRect(x, y, w, 5);
+  vctx.strokeText(lab, x + w / 2, y - 6); vctx.fillText(lab, x + w / 2, y - 6);
+}
+view.addEventListener('wheel', e => {
+  e.preventDefault();
+  const f = Math.exp(-e.deltaY * 0.0015), ns = Math.max(0.02, Math.min(200, scale * f));
+  const r = ns / scale, x = e.offsetX, y = e.offsetY;
+  tx = x - (x - tx) * r; ty = y - (y - ty) * r; scale = ns; fitted = false; draw();
+}, { passive: false });
+let pan = null;
+view.addEventListener('pointerdown', e => { pan = [e.clientX, e.clientY, tx, ty]; view.setPointerCapture(e.pointerId); view.classList.add('drag'); });
+view.addEventListener('pointermove', e => {
+  if (pan) { tx = pan[2] + e.clientX - pan[0]; ty = pan[3] + e.clientY - pan[1]; fitted = false; draw(); }
+  if (data) {
+    const ix = Math.floor((e.offsetX - tx) / scale), iy = Math.floor((e.offsetY - ty) / scale);
+    if (ix >= 0 && iy >= 0 && ix < info.nx && iy < info.ny) {
+      const [sy, sx] = info.scale, [uy, ux] = info.units;
+      $('status').textContent = `x=${ix} y=${iy}  value=${+data[iy*info.nx+ix].toPrecision(6)}  (${(ix*sx).toPrecision(4)} ${ux}, ${(iy*sy).toPrecision(4)} ${uy})  zoom ${scale.toFixed(2)}×`;
+    }
+  }
+});
+view.addEventListener('pointerup', () => { pan = null; view.classList.remove('drag'); });
+view.addEventListener('dblclick', fitView);
+
+// ---- analysis pipeline panel
+let OPS = [], steps = [], lastVersion = -1, putTimer = null, pollTimer = null, stepStatus = [];
+const opByName = n => OPS.find(o => o.name === n);
+fetch('/api/ops').then(r => r.json()).then(j => {
+  OPS = j.ops;
+  const cats = [...new Set(OPS.map(o => o.category))];
+  for (const c of cats) {
+    const g = document.createElement('optgroup'); g.label = c;
+    for (const o of OPS.filter(o => o.category === c)) g.append(new Option(o.name, o.name));
+    $('addOp').append(g);
+  }
+});
+$('addOp').onchange = e => {
+  const o = opByName(e.target.value); e.target.value = ''; if (!o || !origInfo) return;
+  steps.push({ op: o.name, params: Object.fromEntries(o.params.map(p => [p.name, p.default])), enabled: true, open: true });
+  renderSteps(); pushPipeline();
+};
+function renderSteps() {
+  const box = $('steps'); box.innerHTML = '';
+  steps.forEach((s, k) => {
+    const o = opByName(s.op), card = document.createElement('div'); card.className = 'card';
+    const hd = document.createElement('div'); hd.className = 'hd';
+    const en = Object.assign(document.createElement('input'), { type: 'checkbox', checked: s.enabled });
+    en.onchange = () => { s.enabled = en.checked; pushPipeline(); };
+    const dot = document.createElement('span'); dot.className = 'dot'; dot.id = 'dot' + k;
+    const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = `${k + 1}. ${s.op}`;
+    nm.onclick = () => { s.open = !s.open; renderSteps(); };
+    const mk = (t, f, dis) => { const b = document.createElement('button'); b.textContent = t; b.onclick = f; b.disabled = !!dis; return b; };
+    const keep = document.createElement('label'); keep.className = 'keep'; keep.title = 'Save this intermediate result on export';
+    const kc = Object.assign(document.createElement('input'), { type: 'checkbox', checked: !!s.keep || $('saveAll').checked, disabled: $('saveAll').checked });
+    kc.onchange = () => { s.keep = kc.checked; }; keep.append(kc, 'save');
+    hd.append(en, dot, nm, keep,
+      mk('▲', () => { [steps[k-1], steps[k]] = [steps[k], steps[k-1]]; renderSteps(); pushPipeline(); }, k === 0),
+      mk('▼', () => { [steps[k+1], steps[k]] = [steps[k], steps[k+1]]; renderSteps(); pushPipeline(); }, k === steps.length - 1),
+      mk('×', () => { steps.splice(k, 1); renderSteps(); pushPipeline(); }));
+    card.append(hd);
+    if (s.open && o) {
+      const bd = document.createElement('div'); bd.className = 'bd';
+      for (const p of o.params) {
+        const lab = document.createElement('label'); lab.textContent = p.name; let inp;
+        if (p.type === 'bool') {
+          inp = Object.assign(document.createElement('input'), { type: 'checkbox', checked: !!s.params[p.name] });
+          inp.onchange = () => { s.params[p.name] = inp.checked; pushPipeline(); };
+        } else if (p.type === 'choice') {
+          inp = document.createElement('select'); for (const c of p.choices) inp.append(new Option(c, c));
+          inp.value = s.params[p.name]; inp.onchange = () => { s.params[p.name] = inp.value; pushPipeline(); };
+        } else if (p.type === 'str') {
+          inp = Object.assign(document.createElement('input'), { type: 'text', value: s.params[p.name] ?? '' });
+          inp.onchange = () => { s.params[p.name] = inp.value; pushPipeline(); };
+        } else {
+          inp = Object.assign(document.createElement('input'), { type: 'number', value: s.params[p.name], step: p.type === 'int' ? 1 : 'any' });
+          if (p.min !== undefined) inp.min = p.min;
+          if (p.max !== undefined) inp.max = p.max;
+          inp.oninput = () => { if (inp.value !== '') { s.params[p.name] = +inp.value; pushPipeline(); } };
+        }
+        bd.append(lab, inp);
+      }
+      const em = document.createElement('div'); em.className = 'errmsg'; em.id = 'err' + k; bd.append(em);
+      card.append(bd);
+    }
+    box.append(card);
+  });
+  paintStatus();
+}
+function paintStatus() {
+  steps.forEach((s, k) => {
+    const st = stepStatus[k] || { state: 'pending', message: '' };
+    const d = $('dot' + k); if (d) { d.className = 'dot ' + st.state; d.title = st.state + (st.message ? ': ' + st.message : ''); }
+    const e = $('err' + k); if (e) e.textContent = st.state === 'error' ? st.message : '';
+  });
+}
+function pushPipeline() {
+  stepStatus = []; paintStatus(); $('runState').textContent = 'Queued…';
+  clearTimeout(putTimer);
+  putTimer = setTimeout(async () => {
+    const body = JSON.stringify({ steps: steps.map(({ op, params, enabled }) => ({ op, params, enabled })) });
+    const r = await fetch(`/api/pipeline/${origInfo.id}`, { method: 'PUT', body });
+    if (!r.ok) { $('runState').textContent = (await r.json()).error; return; }
+    startPolling();
+  }, 300);
+}
+function startPolling() { if (!pollTimer) pollTimer = setInterval(poll, 250); poll(); }
+async function poll() {
+  const st = await (await fetch(`/api/status/${origInfo.id}`)).json();
+  stepStatus = st.steps; paintStatus();
+  $('runState').textContent = st.running ? 'Running…' : (st.steps.some(s => s.state === 'error') ? 'Finished with an error' : 'Up to date');
+  if (!st.running) {
+    clearInterval(pollTimer); pollTimer = null;
+    resInfo = st.info; lastVersion = st.version;
+    if (stage === 'result') await showStage();
+  }
+}
+async function showStage() {
+  const resized = applyInfo(stage === 'original' ? origInfo : resInfo);
+  await loadFrame(curFrame);
+  autoRange(); if (resized) fitView();
+}
+// ---- save / export / reusable pipelines
+const saveMsg = (t, err) => { $('saveMsg').textContent = t; $('saveMsg').style.color = err ? '#f88' : '#9c9'; };
+$('saveAll').onchange = renderSteps;
+async function refreshDefaultPath(id) {
+  const j = await (await fetch(`/api/export/${id}`)).json();
+  if (!$('savePath').value) $('savePath').value = j.path;
+}
+$('browseBtn').onclick = async () => {
+  if (!origInfo) return saveMsg('Open a dataset first', true);
+  saveMsg('Choose a location in the dialog (it may open behind the browser)…');
+  const r = await fetch(`/api/export/${origInfo.id}/browse`, { method: 'POST', body: JSON.stringify({ path: $('savePath').value }) });
+  const j = await r.json();
+  if (!r.ok) return saveMsg(j.error + ' — type the path instead', true);
+  if (j.path) { $('savePath').value = j.path; saveMsg(''); } else saveMsg('Cancelled');
+};
+$('exportBtn').onclick = async () => {
+  if (!origInfo) return saveMsg('Open a dataset first', true);
+  if (pollTimer || putTimer && $('runState').textContent === 'Queued…') return saveMsg('Wait for the pipeline to finish', true);
+  const inter = $('saveAll').checked ? 'all' : steps.map((s, k) => s.keep && s.enabled ? k : -1).filter(k => k >= 0);
+  const send = overwrite => fetch(`/api/export/${origInfo.id}`, { method: 'POST',
+    body: JSON.stringify({ intermediates: inter, path: $('savePath').value.trim(), overwrite }) });
+  saveMsg('Exporting…');
+  let r = await send(false), j = await r.json();
+  if (r.status === 409) {
+    if (!confirm(`${j.error}.\nOverwrite it?`)) return saveMsg('Not saved — choose another name', true);
+    r = await send(true); j = await r.json();
+  }
+  if (!r.ok) return saveMsg(j.error, true);
+  $('savePath').value = j.path;
+  $('saveMsg').innerHTML = '';
+  saveMsg(`Saved to ${j.path} `);
+  const a = Object.assign(document.createElement('a'), { href: `/api/export/${origInfo.id}/download`, textContent: '(download copy)' });
+  a.style.color = '#8bf'; $('saveMsg').append(a);
+};
+$('savePipe').onclick = () => {
+  if (!origInfo || !steps.length) return saveMsg('Pipeline is empty', true);
+  location.href = `/api/pipelinefile/${origInfo.id}`;   // served as an attachment
+};
+$('loadPipe').onclick = () => { if (!origInfo) return saveMsg('Open a dataset first', true); $('pipeFile').click(); };
+$('pipeFile').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  const r = await fetch(`/api/pipelinefile/${origInfo.id}`, { method: 'POST', body: fd });
+  const j = await r.json();
+  if (!r.ok) return saveMsg(`Not loaded: ${j.error}`, true);
+  steps = j.steps.map(s => ({ ...s, open: false })); renderSteps();
+  saveMsg(`Loaded ${steps.length} step(s) from ${f.name}`);
+  startPolling();
+};
+
+$('showOrig').onchange = e => { stage = e.target.checked ? 'original' : 'result'; showStage(); };
+
+// ---- calibration
+let fileCalib = null, calibTimer = null;
+function syncCalib() {
+  if (!info) return;
+  $('cy').value = +info.scale[0].toPrecision(6); $('cx').value = +info.scale[1].toPrecision(6);
+  $('cu').value = info.units[1] || '';
+  $('csq').checked = info.scale[0] === info.scale[1];
+  $('cMsg').textContent = '';
+}
+function pushCalib(src) {
+  let x = +$('cx').value, y = +$('cy').value;
+  if ($('csq').checked) { if (src === 'cy') x = y; else y = x; $('cx').value = x; $('cy').value = y; }
+  const u = $('cu').value.trim();
+  if (!(x > 0) || !(y > 0)) { $('cMsg').textContent = 'Pixel size must be a positive number'; return; }
+  $('cMsg').textContent = '';
+  for (const i of [info, origInfo, resInfo]) if (i) { i.scale = [y, x]; i.units = [u, u]; }
+  draw();                                                      // immediate; server copy follows
+  clearTimeout(calibTimer);
+  calibTimer = setTimeout(() => fetch(`/api/calib/${origInfo.id}`, { method: 'PUT', body: JSON.stringify({ scale: [y, x], units: [u, u] }) }), 250);
+}
+for (const id of ['cx', 'cy']) $(id).oninput = () => pushCalib(id);
+$('cu').oninput = () => pushCalib('cx');
+$('csq').onchange = () => pushCalib('cx');
+$('sbShow').onchange = $('sbPos').onchange = draw;
+$('cReset').onclick = () => {
+  if (!fileCalib) return;
+  for (const i of [info, origInfo, resInfo]) if (i) { i.scale = fileCalib.scale.slice(); i.units = fileCalib.units.slice(); }
+  syncCalib(); pushCalib('cx');
+};
+
+// ---- controls
+$('openBtn').onclick = () => $('file').click();
+$('file').onchange = e => e.target.files[0] && openFile(e.target.files[0]);
+$('auto').onclick = autoRange;
+$('full').onclick = () => { lo = dmin; hi = dmax; applyWindow(); };
+$('fit').onclick = fitView;
+$('log').onchange = drawHist;
+$('lo').onchange = e => { lo = +e.target.value; applyWindow(); };
+$('hi').onchange = e => { hi = +e.target.value; applyWindow(); };
+$('cmap').onchange = e => { LUT = lut(e.target.value); applyWindow(); };
+$('frame').oninput = e => { $('frameLbl').textContent = e.target.value; loadFrame(+e.target.value); };
+const dz = $('drop');
+addEventListener('dragover', e => { e.preventDefault(); dz.style.display = 'flex'; });
+addEventListener('dragleave', e => { if (!e.relatedTarget) dz.style.display = 'none'; });
+addEventListener('drop', e => { e.preventDefault(); dz.style.display = 'none'; e.dataTransfer.files[0] && openFile(e.dataTransfer.files[0]); });
+new ResizeObserver(resize).observe($('main'));   // also fires on panel/layout changes, zoom, DPR change
+new ResizeObserver(() => drawHist()).observe(hist);
+addEventListener('resize', () => { resize(); drawHist(); });
+
+resize();
+const id = new URLSearchParams(location.search).get('id');
+if (id) fetch(`/api/info/${id}`).then(r => r.json()).then(setDataset);
+</script>
+</body>
+</html>
