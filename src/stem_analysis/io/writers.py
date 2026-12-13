@@ -95,6 +95,7 @@ def save_result(path, original, result, *, pipeline=None, intermediates=None, ca
         for k, s in enumerate(steps):
             sg = p.create_group(_step_name(k, s))
             sg.attrs["op"], sg.attrs["enabled"] = s["op"], bool(s.get("enabled", True))
+            sg.attrs["map"] = bool(s.get("map", True))
             for n, v in (s.get("params") or {}).items():
                 sg.attrs[n] = v if isinstance(v, (int, float, bool, str)) else _dumps(v)
 
@@ -105,7 +106,10 @@ def save_result(path, original, result, *, pipeline=None, intermediates=None, ca
                 d.attrs["step_index"] = k
 
         r = f.create_group("result")
-        _write_data(r, "data", result)
+        if result is None:   # result == original: link instead of storing twice
+            r["data"] = h5py.SoftLink("/original/data")
+        else:
+            _write_data(r, "data", result)
         _calib_attrs(r, result_calibration or calibration)
     return os.fspath(path)
 

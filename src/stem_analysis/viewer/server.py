@@ -1,7 +1,10 @@
 """Tiny micrograph viewer: tornado server + static page. Readers come from rosettasciio."""
 import argparse
+import atexit
+import gc
 import itertools
 import json
+import logging
 import os
 import tempfile
 import webbrowser
@@ -9,73 +12,264 @@ import webbrowser
 import numpy as np
 import tornado.ioloop
 import tornado.web
+import tornado.websocket
 
 from ..io import read
 from ..io.writers import load_pipeline, pipeline_from_text, save_pipeline
-from .pipeline import Dataset, ops_schema
+from . import errorlog
+from .sidata import SIDataset
+from ..operations import load_ops, ops_schema
+from .pipeline import Dataset
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 DATASETS = {}  # id -> pipeline.Dataset
 _ids = itertools.count(1)
 
 
-def register(path, name, source_path=None):
+def register(path, name, source_path=None, roles=None):
     """source_path: where the data really came from (None for browser uploads read from a temp file)."""
-    return register_array(read(path), name, source_path)
+    return register_array(read(path), name, source_path, roles)
 
 
-def register_array(d, name, source_path=None):
-    """d: rsciio-style dict {"data", "axes"}, or a plain ndarray."""
+def register_array(d, name, source_path=None, roles=None):
+    """d: rsciio-style dict {"data", "axes"}, or a plain ndarray. roles: optional list of nav/sig/time per axis."""
     if not isinstance(d, dict):
         d = {"data": d}
-    data = np.squeeze(np.asarray(d["data"]))
-    if data.ndim < 2:
-        raise ValueError(f"Data is {data.ndim}-D after squeeze; need at least 2-D")
-    # last two axes are image (y, x); everything else is flattened into frames
-    ny, nx = data.shape[-2:]
-    frames = data.reshape(-1, ny, nx)
-    ax = d.get("axes", [])
-    xa = ax[-1] if len(ax) >= 1 else {}
-    ya = ax[-2] if len(ax) >= 2 else {}
+    data = np.asarray(d["data"])
+    axes = list(d.get("axes", []))
+    keep = [k for k, n in enumerate(data.shape) if n > 1]      # drop singleton axes
+    if len(keep) < 2:
+        raise ValueError(f"Data has shape {data.shape}; need at least 2 non-singleton axes")
+    if len(keep) < data.ndim:
+        data = data.reshape([data.shape[k] for k in keep])
+        axes = [axes[k] if k < len(axes) else {} for k in keep]
     i = next(_ids)
-    meta = {
-        "dtype": str(data.dtype),
-        "scale": [float(ya.get("scale", 1) or 1), float(xa.get("scale", 1) or 1)],
-        "units": [str(ya.get("units", "") or ""), str(xa.get("units", "") or "")],
-    }
-    meta["file_scale"], meta["file_units"] = list(meta["scale"]), list(meta["units"])
-    source = {"path": source_path, "raw": frames, "axes": d.get("axes", []),
-              "metadata": d.get("metadata", {}), "original_metadata": d.get("original_metadata", {})}
-    DATASETS[i] = Dataset(i, name, frames, meta, source)
+    source = {"path": source_path, "metadata": d.get("metadata", {}), "original_metadata": d.get("original_metadata", {})}
+    DATASETS[i] = SIDataset(i, name, data, axes, source, roles)
     return DATASETS[i].info()
 
 
-class Index(tornado.web.RequestHandler):
+class Log(tornado.web.RequestHandler):
+    """GET entries after ?since=ID; POST reports a browser-side error; DELETE clears."""
     def get(self):
-        self.set_header("Content-Type", "text/html")
-        with open(os.path.join(STATIC, "index.html"), "rb") as f:
+        self.write({"entries": errorlog.entries(int(self.get_argument("since", 0))), "file": str(errorlog.LOG_FILE)})
+
+    def post(self):
+        b = json.loads(self.request.body or b"{}")
+        errorlog.log.log(logging.ERROR if b.get("level") == "error" else logging.WARNING,
+                         "[browser %s] %s%s", self.request.headers.get("Referer", "").split("//")[-1].split("?")[0],
+                         str(b.get("msg", ""))[:2000], ("\n" + str(b["tb"])[:4000]) if b.get("tb") else "")
+
+    def delete(self):
+        errorlog.clear()
+
+
+class ConsoleJS(tornado.web.RequestHandler):
+    def get(self):
+        self.set_header("Content-Type", "text/javascript")
+        with open(os.path.join(STATIC, "console.js"), "rb") as f:
             self.write(f.read())
 
 
-class Open(tornado.web.RequestHandler):
-    def post(self):
+class Index(tornado.web.RequestHandler):
+    def initialize(self, page="si.html"):
+        self.page = page
+
+    def get(self):
+        self.set_header("Content-Type", "text/html")
+        with open(os.path.join(STATIC, self.page), "rb") as f:
+            self.write(f.read())
+
+
+def _fail(handler, e):
+    errorlog.log.warning("%s %s failed: %s", handler.request.method, handler.request.path, e, exc_info=True)
+    handler.set_status(400)
+    handler.write({"error": str(e)})
+
+
+class SISignal(tornado.web.RequestHandler):
+    def get(self, i):
+        ds = _ds(i)
+        g = lambda k, d=0: float(self.get_argument(k, d))
         try:
-            if self.request.files:
-                f = self.request.files["file"][0]
-                suffix = os.path.splitext(f["filename"])[1]
-                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as t:
-                    t.write(f["body"])
-                try:
-                    info = register(t.name, f["filename"], None)
-                finally:
-                    os.unlink(t.name)
-            else:
-                path = json.loads(self.request.body)["path"]
-                info = register(path, os.path.basename(path), os.path.abspath(path))
-            self.write(info)
+            sp = ds.signal_at(int(g("t")), g("y"), g("x"), g("r"), self.get_argument("which", "point"))
+        except ValueError as e:
+            return _fail(self, e)
+        self.set_header("Content-Type", "application/octet-stream")
+        self.write(np.ascontiguousarray(sp, dtype="<f4").tobytes())
+
+
+class SIPatch(tornado.web.RequestHandler):
+    def get(self, i):
+        """Result of the unmapped steps on a patch around the probe: int32 [y0, x0, h, w] + float32 image."""
+        ds = _ds(i)
+        g = lambda k, d=0: float(self.get_argument(k, d))
+        try:
+            p = ds.patch(int(g("t")), g("y"), g("x"), g("r"), int(g("show", 8)))
+        except ValueError as e:
+            return _fail(self, e)
+        self.set_header("Content-Type", "application/octet-stream")
+        if p is None:
+            return self.write(np.array([0, 0, 0, 0], "<i4").tobytes())
+        y0, x0, a = p
+        self.write(np.array([y0, x0, a.shape[0], a.shape[1]], "<i4").tobytes() + np.ascontiguousarray(a, "<f4").tobytes())
+
+
+class Preview(tornado.web.RequestHandler):
+    def put(self, i):
+        """Body: {"step": k | null} — which pipeline step the viewer shows."""
+        try:
+            k = json.loads(self.request.body).get("step")
+            _ds(i).set_preview(None if k is None else int(k))
+            self.write({"ok": True})
         except Exception as e:
+            _fail(self, e)
+
+
+class Axes(tornado.web.RequestHandler):
+    def put(self, i):
+        """Body: {"roles": [...], "axes": [{name, scale, offset, units}, ...]} (axes optional)."""
+        try:
+            b = json.loads(self.request.body)
+            ds = _ds(i)
+            ds.set_roles(b.get("roles") or ds.roles, b.get("axes"))
+            self.write(ds.info())
+        except Exception as e:
+            _fail(self, e)
+
+
+_UPLOADS = []
+
+
+@atexit.register
+def _cleanup_uploads():
+    for p in _UPLOADS:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+MAX_UPLOAD = 64 * 1024**3
+
+
+async def _register_async(*args):
+    """Read the file off the event loop so the server keeps answering while a big file loads."""
+    return await tornado.ioloop.IOLoop.current().run_in_executor(None, register, *args)
+
+
+class Open(tornado.web.RequestHandler):
+    """Open a file that is already on this machine, by path (nothing is uploaded)."""
+    async def post(self):
+        try:
+            path = os.path.expanduser(json.loads(self.request.body)["path"].strip().strip('"'))
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"no such file: {path}")
+            self.write(await _register_async(path, os.path.basename(path), os.path.abspath(path)))
+        except Exception as e:
+            errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
             self.set_status(400)
             self.write({"error": str(e)})
+
+
+@tornado.web.stream_request_body
+class Upload(tornado.web.RequestHandler):
+    """Upload streamed straight to a temp file chunk by chunk: memory use stays small at any size.
+
+    The browser sends the raw file as the request body (no multipart); the name is in ?name=.
+    """
+    def prepare(self):
+        self.request.connection.set_max_body_size(MAX_UPLOAD)
+        self.name = os.path.basename(self.get_argument("name", "upload"))
+        self.tmp = tempfile.NamedTemporaryFile(suffix=os.path.splitext(self.name)[1], delete=False)
+        self.received = 0
+
+    def data_received(self, chunk):
+        self.tmp.write(chunk)
+        self.received += len(chunk)
+
+    def on_connection_close(self):  # browser cancelled / tab closed mid-upload
+        self._discard()
+
+    def _discard(self):
+        if getattr(self, "tmp", None) is not None:
+            self.tmp.close()
+            try:
+                os.unlink(self.tmp.name)
+            except OSError:
+                pass
+            self.tmp = None
+
+    async def post(self):
+        self.tmp.close()
+        path = self.tmp.name
+        try:
+            if self.received == 0:
+                raise ValueError("empty upload")
+            info = await _register_async(path, self.name, None)
+            _UPLOADS.append(path)        # normally deleted when the dataset is released; else at exit
+            DATASETS[info["id"]].temp_path = path
+            self.tmp = None
+            self.write(info)
+        except Exception as e:
+            self._discard()
+            errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
+            self.set_status(400)
+            self.write({"error": str(e)})
+
+
+# ---- releasing memory when the viewer tab is closed ---------------------------------------
+# Each open page holds a WebSocket to /ws/<id>. When the last one for a dataset closes, the
+# dataset is freed after a short grace period (so a reload or the 2D -> 4D redirect keeps it).
+RELEASE_GRACE = 8.0
+_clients = {}   # id -> number of open pages
+_timers = {}    # id -> pending release handle
+
+
+def release_dataset(i):
+    ds = DATASETS.pop(i, None)
+    _clients.pop(i, None)
+    _timers.pop(i, None)
+    if ds is None:
+        return
+    if hasattr(ds, "close"):
+        ds.close()
+    tmp = getattr(ds, "temp_path", None)
+    del ds
+    if tmp:
+        try:
+            os.unlink(tmp)
+            _UPLOADS.remove(tmp)
+        except (OSError, ValueError):
+            pass
+    gc.collect()
+    print(f"Released dataset {i} (viewer closed)")
+
+
+class Session(tornado.websocket.WebSocketHandler):
+    def check_origin(self, origin):      # local app: only accept pages served from this host
+        return origin.split("://", 1)[-1].split("/")[0].split(":")[0] in ("localhost", "127.0.0.1")
+
+    def open(self, i):
+        self.i = int(i)
+        if self.i not in DATASETS:
+            self.close(4404, "dataset not found")
+            return
+        _clients[self.i] = _clients.get(self.i, 0) + 1
+        t = _timers.pop(self.i, None)
+        if t is not None:
+            tornado.ioloop.IOLoop.current().remove_timeout(t)
+
+    def on_message(self, message):       # page heartbeat; nothing to do
+        pass
+
+    def on_close(self):
+        i = getattr(self, "i", None)
+        if i is None or i not in _clients:
+            return
+        _clients[i] -= 1
+        if _clients[i] <= 0:
+            _timers[i] = tornado.ioloop.IOLoop.current().call_later(RELEASE_GRACE, release_dataset, i)
 
 
 def _ds(i):
@@ -113,6 +307,7 @@ class Pipeline(tornado.web.RequestHandler):
             _ds(i).set_pipeline(json.loads(self.request.body)["steps"])
             self.write({"ok": True})
         except Exception as e:
+            errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
             self.set_status(400)
             self.write({"error": str(e)})
 
@@ -153,6 +348,7 @@ class Export(tornado.web.RequestHandler):
             try:
                 path = _check_export_path(b.get("path") or _default_export_path(ds), b.get("overwrite"))
             except FileExistsError as e:
+                errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
                 self.set_status(409)
                 self.write({"error": f"{e} already exists", "exists": True})
                 return
@@ -160,6 +356,7 @@ class Export(tornado.web.RequestHandler):
             ds.last_export = path
             self.write({"path": path})
         except Exception as e:
+            errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
             self.set_status(400)
             self.write({"error": str(e)})
 
@@ -188,6 +385,7 @@ class Browse(tornado.web.RequestHandler):
             path = await tornado.ioloop.IOLoop.current().run_in_executor(None, _ask_save_path, initial)
             self.write({"path": path})
         except Exception as e:
+            errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
             self.set_status(400)
             self.write({"error": f"Could not open a file dialog: {e}"})
 
@@ -232,6 +430,7 @@ class PipelineFile(tornado.web.RequestHandler):
             ds.set_pipeline(steps)  # validates every op before touching the current pipeline
             self.write({"steps": ds.steps})
         except Exception as e:
+            errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
             self.set_status(400)
             self.write({"error": str(e)})
 
@@ -242,6 +441,7 @@ class Calib(tornado.web.RequestHandler):
             b = json.loads(self.request.body)
             self.write(_ds(i).set_calibration(b["scale"], b["units"]))
         except Exception as e:
+            errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
             self.set_status(400)
             self.write({"error": str(e)})
 
@@ -255,27 +455,33 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Micrograph viewer")
     ap.add_argument("file", nargs="?")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--ops", nargs="*", default=[], help="Python files that register operations with @operation")
     a = ap.parse_args(argv)
+    if a.ops:
+        load_ops(*a.ops)
     serve(a.file, a.port)
 
 
-def serve(source=None, port=8765):
+def serve(source=None, port=8765, roles=None):
     """Start the viewer. source: file path, numpy array (2-D/3-D), or None."""
     app = tornado.web.Application(
-        [(r"/", Index), (r"/api/open", Open), (r"/api/info/(\d+)", Info), (r"/api/data/(\d+)", Data),
+        [(r"/", Index), (r"/4d", tornado.web.RedirectHandler, {"url": "/"}),
+         (r"/api/preview/(\d+)", Preview), (r"/api/si/(\d+)/signal", SISignal), (r"/api/si/(\d+)/patch", SIPatch), (r"/api/axes/(\d+)", Axes), (r"/ws/(\d+)", Session), (r"/api/log", Log), (r"/console.js", ConsoleJS), (r"/api/open", Open), (r"/api/upload", Upload), (r"/api/info/(\d+)", Info), (r"/api/data/(\d+)", Data),
          (r"/api/ops", Ops), (r"/api/pipeline/(\d+)", Pipeline), (r"/api/status/(\d+)", Status), (r"/api/calib/(\d+)", Calib),
          (r"/api/export/(\d+)", Export), (r"/api/export/(\d+)/download", ExportDownload),
          (r"/api/export/(\d+)/browse", Browse),
          (r"/api/pipelinefile/(\d+)", PipelineFile)],
-        max_body_size=4 * 1024**3,
     )
+    # normal requests keep tornado's 100 MB default; only /api/upload streams larger bodies to disk
+    errorlog.install()
+    errorlog.install_loop_handler(tornado.ioloop.IOLoop.current().asyncio_loop)
     app.listen(port, address="127.0.0.1")
     url = f"http://localhost:{port}/"
     if source is not None:
-        info = (register(source, os.path.basename(source), os.path.abspath(source))
+        info = (register(source, os.path.basename(source), os.path.abspath(source), roles)
                 if isinstance(source, (str, os.PathLike))
-                else register_array(source, "array"))
+                else register_array(source, "array", roles=roles))
         url += f"?id={info['id']}"
-    print("Serving", url)
+    print("Serving", url, f"(errors are logged to {errorlog.LOG_FILE})")
     webbrowser.open(url)
     tornado.ioloop.IOLoop.current().start()
