@@ -10,6 +10,7 @@ on demand. Image-sized results are always kept.
 """
 import copy
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -25,11 +26,30 @@ def _calib(state):
     return {"scale": [a["y"]["scale"], a["x"]["scale"]], "units": [a["y"]["units"], a["x"]["units"]]}
 
 
+def _save_png(path, state, t=0, cmap="gray", vrange=None):
+    """Render the result image (frame ``t``) with the nature style and a scale bar; 89 mm wide, 300 dpi."""
+    from matplotlib.figure import Figure
+    from ..plot import PlotImage
+    img = state.image()[min(max(int(t), 0), state.T - 1)]
+    a = state.axes
+    ok = np.isfinite(img)
+    lo, hi = (np.percentile(img[ok], [1, 99.5]) if ok.any() else (0.0, 1.0))
+    if vrange and len(vrange) == 2 and np.isfinite(vrange).all() and vrange[1] > vrange[0]:
+        lo, hi = vrange                      # the intensity range set in the viewer
+    ny, nx = img.shape
+    w = 89 / 25.4
+    fig = Figure(figsize=(w, w * min(max(ny / nx, 0.3), 3) / 0.9 + 0.1))
+    PlotImage(fig, img, float(a["x"]["scale"]) or 1.0, vmin=float(lo), vmax=float(hi), cmap=cmap,
+              unit=a["x"]["units"] or "px", show=False)
+    fig.savefig(path, dpi=300)
+    return path
+
+
 def _nfull_of(steps):
     """Number of leading steps that run on the whole dataset (the rest run on a patch around the probe)."""
     n = 0
     for k, s in enumerate(steps):
-        if s.get("map", True):
+        if s.get("map", False):
             n = k + 1
     return n
 
@@ -128,7 +148,7 @@ class Dataset:
                 raise ValueError(f"step {k + 1} ({s['op']}): 'apply over signal' was removed; use a signal ('sig') operation")
             # a step can run on a patch only if it is local; data without signal axes has no probe, so always map
             can_local = op["scope"] in ("sig", "reduce") or (op["scope"] == "nav" and op["halo"] is not None)
-            mp = bool(s.get("map", True)) or not can_local or self.state0.n_sig == 0
+            mp = bool(s.get("map", False)) or not can_local or self.state0.n_sig == 0
             clean.append({"op": s["op"], "params": params, "enabled": bool(s.get("enabled", True)), "map": mp})
             if s.get("keep"):
                 keep.add(k)
@@ -245,7 +265,9 @@ class Dataset:
                 "min": float(img.min()), "max": float(img.max()),
                 "scale": [a["y"]["scale"], a["x"]["scale"]], "units": [a["y"]["units"], a["x"]["units"]],
                 "preview": self.preview, "displayed_step": self._disp,
-                "has_local": _nfull_of(self.steps) < len(self.steps)}
+                "has_local": _nfull_of(self.steps) < len(self.steps),
+                "halo": sum(op_halo(OPS[q["op"]], q["params"]) or 0
+                            for q in self.steps[_nfull_of(self.steps):] if q["enabled"])}
         ss = self.signal_state() if state is None else (st if st.n_sig else None)
         if ss is not None:
             info.update({"sig_n": ss.n_sig, "sig_shape": ss.sig_shape, "sig_axes": ss.axes["sig"],
@@ -336,7 +358,7 @@ class Dataset:
         return ss.signal_at(t, y, x, r, which)
 
     # ---- export -----------------------------------------------------------------------------
-    def export(self, path, intermediates=()):
+    def export(self, path, intermediates=(), cmap="gray", vrange=None):
         """Save original + pipeline + chosen intermediate steps + result to one HDF5 file."""
         from ..io.writers import save_result
         with self._lock:
@@ -361,9 +383,15 @@ class Dataset:
         res = None if last < 0 else final.data
         if res is not None and res.shape[0] == 1 and res.ndim == 3:
             res = res[0]
-        return save_result(path, raw, res, pipeline=steps, intermediates=inter,
+        out = save_result(path, raw, res, pipeline=steps, intermediates=inter,
                            calibration=_calib(self.state0), result_calibration=_calib(final),
                            source=self.source.get("path") or self.name,
                            metadata=self.source.get("metadata"),
                            original_metadata=self.source.get("original_metadata"),
                            axes=self.source.get("axes"))
+        try:
+            self.last_png = _save_png(os.path.splitext(os.fspath(path))[0] + ".png", final, cmap=cmap, vrange=vrange)
+        except Exception as e:      # the .h5 is already written; report the figure problem without failing the export
+            self.last_png = None
+            log.warning("PNG export failed: %s", e, exc_info=True)
+        return out

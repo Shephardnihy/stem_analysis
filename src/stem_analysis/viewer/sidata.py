@@ -68,7 +68,7 @@ class SIDataset:
             from ..operations.signal import default_detector, default_window
             step = ({"op": "Virtual detector", "params": default_detector(state0, "bf")} if len(sg) == 2
                     else {"op": "Energy window", "params": default_window(state0)})
-            self.pipe.set_pipeline([{**step, "enabled": True}])
+            self.pipe.set_pipeline([{**step, "enabled": True, "map": True}])   # the first image must exist, so it is mapped
         return self
 
     def close(self):
@@ -124,5 +124,5 @@ class SIDataset:
     def patch(self, t, y, x, r=0, show=8):
         return self.pipe.patch(t, y, x, r, show)
 
-    def export(self, path, intermediates=()):
-        return self.pipe.export(path, intermediates)
+    def export(self, path, intermediates=(), cmap="gray", vrange=None):
+        return self.pipe.export(path, intermediates, cmap, vrange)

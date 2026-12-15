@@ -1,7 +1,7 @@
 """Tiny micrograph viewer: tornado server + static page. Readers come from rosettasciio."""
-import argparse
-import atexit
-import gc
+import argparse # parse arguments
+import atexit # cleanup on exit (interpreter)
+import gc # garbage collection
 import itertools
 import json
 import logging
@@ -18,7 +18,7 @@ from ..io import read
 from ..io.writers import load_pipeline, pipeline_from_text, save_pipeline
 from . import errorlog
 from .sidata import SIDataset
-from ..operations import load_ops, ops_schema
+from ..operations import load_ops, ops_schema, set_workers
 from .pipeline import Dataset
 
 STATIC = os.path.join(os.path.dirname(__file__), "static")
@@ -293,6 +293,29 @@ class Data(tornado.web.RequestHandler):
         self.write(ds.frame(n, self.get_argument("stage", "result")).tobytes())
 
 
+def _cmaps():
+    """matplotlib colormaps (colorcet's register themselves as ``cet_*``), grouped, without the ``_r`` twins."""
+    import matplotlib
+    import colorcet  # noqa: F401  (registers its maps with matplotlib)
+    names = sorted((n for n in matplotlib.colormaps if not n.endswith("_r")), key=str.lower)
+    cet = [n for n in names if n.startswith("cet_")]
+    return [{"group": "matplotlib", "names": [n for n in names if n not in cet]},
+            {"group": "colorcet", "names": cet}]
+
+
+class Colormaps(tornado.web.RequestHandler):
+    def get(self, name=None):
+        import matplotlib
+        import numpy as np
+        if not name:
+            self.write({"groups": _cmaps()})
+            return
+        if name not in matplotlib.colormaps:
+            raise tornado.web.HTTPError(404)
+        lut = (matplotlib.colormaps[name](np.linspace(0, 1, 256))[:, :3] * 255).round().astype(int)
+        self.write({"lut": lut.ravel().tolist()})
+
+
 class Ops(tornado.web.RequestHandler):
     def get(self):
         self.write({"ops": ops_schema()})
@@ -352,9 +375,9 @@ class Export(tornado.web.RequestHandler):
                 self.set_status(409)
                 self.write({"error": f"{e} already exists", "exists": True})
                 return
-            ds.export(path, b.get("intermediates") or [])
+            ds.export(path, b.get("intermediates") or [], cmap=b.get("cmap") or "gray", vrange=b.get("range"))
             ds.last_export = path
-            self.write({"path": path})
+            self.write({"path": path, "png": getattr(ds.pipe, "last_png", None)})
         except Exception as e:
             errorlog.log.warning("%s %s failed: %s", self.request.method, self.request.path, e, exc_info=True)
             self.set_status(400)
@@ -456,7 +479,11 @@ def main(argv=None):
     ap.add_argument("file", nargs="?")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--ops", nargs="*", default=[], help="Python files that register operations with @operation")
+    ap.add_argument("--workers", type=int, default=None,
+                    help="worker threads for mapped runs (default: core count, at most 8; env STEM_ANALYSIS_WORKERS)")
     a = ap.parse_args(argv)
+    if a.workers:
+        set_workers(a.workers)
     if a.ops:
         load_ops(*a.ops)
     serve(a.file, a.port)
@@ -467,7 +494,7 @@ def serve(source=None, port=8765, roles=None):
     app = tornado.web.Application(
         [(r"/", Index), (r"/4d", tornado.web.RedirectHandler, {"url": "/"}),
          (r"/api/preview/(\d+)", Preview), (r"/api/si/(\d+)/signal", SISignal), (r"/api/si/(\d+)/patch", SIPatch), (r"/api/axes/(\d+)", Axes), (r"/ws/(\d+)", Session), (r"/api/log", Log), (r"/console.js", ConsoleJS), (r"/api/open", Open), (r"/api/upload", Upload), (r"/api/info/(\d+)", Info), (r"/api/data/(\d+)", Data),
-         (r"/api/ops", Ops), (r"/api/pipeline/(\d+)", Pipeline), (r"/api/status/(\d+)", Status), (r"/api/calib/(\d+)", Calib),
+         (r"/api/ops", Ops), (r"/api/colormaps", Colormaps), (r"/api/colormap/([\w.+-]+)", Colormaps), (r"/api/pipeline/(\d+)", Pipeline), (r"/api/status/(\d+)", Status), (r"/api/calib/(\d+)", Calib),
          (r"/api/export/(\d+)", Export), (r"/api/export/(\d+)/download", ExportDownload),
          (r"/api/export/(\d+)/browse", Browse),
          (r"/api/pipelinefile/(\d+)", PipelineFile)],

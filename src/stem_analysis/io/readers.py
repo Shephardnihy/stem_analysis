@@ -28,16 +28,23 @@ def _read_rsciio(path, ext):
             continue
         try:
             out = importlib.import_module(p["api"]).file_reader(path)
-            return out[0] if isinstance(out, list) else out
+            return out[-1] if isinstance(out, list) else out
         except Exception as e:  # several plugins can share an extension; try the next
             errors.append(f"{p['name']}: {e}")
     return None, errors
 
 
 def read(path):
-    """Read the first dataset in ``path``. Returns {"data": ndarray, "axes": [...]}."""
+    """Read the first dataset in ``path``. Returns {"data": ndarray, "axes": [...]}.
+
+    A viewer export (``.h5`` written by Export) returns its result; see ``read_export`` for the original or an
+    intermediate step."""
     path = os.fspath(path)
     ext = os.path.splitext(path)[1].lstrip(".").lower()
+    if ext in ("h5", "hdf5"):
+        from .writers import is_export, read_export
+        if is_export(path):                      # a viewer export: open its result (use read_export for other stages)
+            return read_export(path)
     res = _read_rsciio(path, ext)
     if isinstance(res, dict):
         return res

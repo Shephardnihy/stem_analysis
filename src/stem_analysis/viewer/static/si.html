@@ -24,6 +24,9 @@
   .card .hd button { padding: 0 5px; }
   .card .bd { padding: 4px 8px 8px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; align-items: center; }
   .card .bd input[type=number], .card .bd input[type=text], .card .bd select { width: 100%; }
+  .card .bd .sl { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .card .bd .sl input[type=range] { flex: 1; min-width: 0; padding: 0; accent-color: #6ab; }
+  .card .bd .sl input[type=number] { width: 66px; flex: none; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: #666; flex: none; }
   .dot.running { background: #fc4; animation: pulse 0.8s infinite alternate; }
   .dot.done { background: #5c8; } .dot.error { background: #f55; } .dot.skipped { background: #444; }
@@ -74,7 +77,7 @@
     <div id="saveInter" class="row"><label><input type="checkbox" id="saveAll"> Save all intermediate results</label></div>
     <label for="savePath" style="font-size:12px;color:#9ab">Save to</label>
     <div class="row"><input type="text" id="savePath" style="flex:1;min-width:0" spellcheck="false" title="Full path of the .h5 file to write"><button id="browseBtn" title="Choose location">Browse…</button></div>
-    <div class="row"><button id="exportBtn" style="flex:1">Export (.h5)</button></div>
+    <div class="row"><button id="exportBtn" style="flex:1">Export (.h5 + .png)</button></div>
     <div class="row" id="pipeBtns"><button id="savePipe" style="flex:1">Save pipeline</button><button id="loadPipe" style="flex:1">Load pipeline</button>
       <input type="file" id="pipeFile" accept=".json,.h5,.hdf5" hidden></div>
     <div id="saveMsg" style="font-size:12px;word-break:break-all"></div>
@@ -107,12 +110,18 @@
     <div class="row"><label><input type="checkbox" id="sgLog"> Log intensity</label></div>
   </div>
 
+  <h3>Line profile</h3>
+  <div class="row"><label><input type="checkbox" id="lpOn"> Draw line on image</label><button id="lpClear">Clear</button><button id="lpCsv">CSV</button></div>
+  <div class="row"><label>Width (px, averaged)</label><input type="number" id="lpW" value="1" min="1" step="1"></div>
+  <canvas id="lp" style="width:100%;height:150px;background:#111;display:block"></canvas>
+  <div class="note" id="lpNote">Tick the box, then drag on the image. Wheel zooms the plot; drag pans; double-click refits.</div>
+
   <h3>Display</h3>
   <canvas id="hist"></canvas>
   <div class="row"><label>Min</label><input type="number" id="lo" step="any"><label>Max</label><input type="number" id="hi" step="any"></div>
   <div class="row"><button id="auto">Auto (1–99.5%)</button><button id="full">Full</button></div>
   <div class="row"><label><input type="checkbox" id="autoUpd"> Auto contrast on update</label></div>
-  <div class="row"><label>Colormap</label><select id="cmap"><option>gray</option><option>inferno</option><option>viridis</option></select></div>
+  <div class="row"><label>Colormap</label><select id="cmap"><option>gray</option><option>inferno</option><option>viridis</option></select><label style="margin-left:6px"><input type="checkbox" id="cmapRev"> reverse</label></div>
   <div class="row"><label><input type="checkbox" id="log"> Log histogram</label><label><input type="checkbox" id="sbShow" checked> Scale bar</label><button id="fit">Reset view</button></div>
   <div class="note">Image: click or drag to move the probe (signal data). Wheel zooms; drag pans; double-click refits. Arrow keys step frames.</div>
 </div>
@@ -125,8 +134,11 @@ const ANCHORS = {
   inferno: [[0,0,4],[87,16,110],[188,55,84],[249,142,9],[252,255,164]],
   viridis: [[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]],
 };
+const LUTS = {};   // name -> Uint8ClampedArray(768), filled by useCmap() from /api/colormap/<name>
 function lut(name) {
-  const a = ANCHORS[name], out = new Uint8ClampedArray(256 * 3);
+  const rev = name.endsWith('_r'), base = rev ? name.slice(0, -2) : name, L = LUTS[base];
+  if (L) { if (!rev) return L; const o = new Uint8ClampedArray(768); for (let i = 0; i < 256; i++) for (let c = 0; c < 3; c++) o[i*3+c] = L[(255-i)*3+c]; return o; }
+  const a = ANCHORS[base] || ANCHORS.gray, out = new Uint8ClampedArray(256 * 3);
   for (let i = 0; i < 256; i++) {
     const t = i / 255 * (a.length - 1), k = Math.min(Math.floor(t), a.length - 2), f = t - k;
     for (let c = 0; c < 3; c++) out[i*3+c] = a[k][c] + (a[k+1][c] - a[k][c]) * f;
@@ -414,12 +426,20 @@ async function loadPatch(alive) {
   rs.draw();
 }
 
-rs.overlay = (c, P, s) => {                           // probe crosshair + averaging box
+rs.overlay = (c, P, s) => { probeOverlay(c, P, s); lineOverlay(c, P); };
+function probeOverlay(c, P, s) {                      // probe crosshair + averaging box
   if (!info || !info.sig_n) return;
-  if (patchImg && info.has_local) {                   // unmapped steps: their result on a patch around the probe
-    const [a, b] = P(patchImg.x0, patchImg.y0); c.imageSmoothingEnabled = false;
-    c.drawImage(patchImg.cv, a, b, patchImg.w * s, patchImg.h * s);
-    c.lineWidth = 1; c.strokeStyle = '#fc4'; c.strokeRect(a, b, patchImg.w * s, patchImg.h * s);
+  if (info.has_local) {                               // unmapped steps run only around the probe: outline what they read
+    const H = info.halo || 0, [a, b] = P(probe.x - H, probe.y - H), w = (2 * H + 1) * s;
+    c.save(); c.setLineDash([5, 4]); c.lineWidth = 2.5; c.strokeStyle = '#000a'; c.strokeRect(a, b, w, w);
+    c.lineWidth = 1.2; c.strokeStyle = '#fc4'; c.strokeRect(a, b, w, w); c.restore();
+    if (patchImg) {                                   // inset thumbnail of the computed patch, in the pane's top-right corner
+      const z = Math.max(1, Math.floor(Math.min(150, rs.cssW * 0.25) / Math.max(patchImg.w, patchImg.h))), W = patchImg.w * z, Hh = patchImg.h * z;
+      const x0 = rs.cssW - 12 - W, y0 = 30;
+      c.imageSmoothingEnabled = false; c.drawImage(patchImg.cv, x0, y0, W, Hh);
+      c.lineWidth = 1; c.strokeStyle = '#fc4'; c.strokeRect(x0 - 0.5, y0 - 0.5, W + 1, Hh + 1);
+      c.font = '11px system-ui, sans-serif'; c.fillStyle = '#fc4'; c.textAlign = 'right'; c.fillText('map off: result near probe', x0 + W, y0 - 5);
+    }
   }
   const r = $('which').value === 'point' ? Math.max(0, +$('avgR').value || 0) : -1; if (r < 0) return;
   const [a, b] = P(probe.x - r, probe.y - r), w = (2 * r + 1) * s;
@@ -427,7 +447,7 @@ rs.overlay = (c, P, s) => {                           // probe crosshair + avera
   const [cx, cy] = P(probe.x + 0.5, probe.y + 0.5);
   c.beginPath(); c.moveTo(cx - 10, cy); c.lineTo(cx - 3, cy); c.moveTo(cx + 3, cy); c.lineTo(cx + 10, cy);
   c.moveTo(cx, cy - 10); c.lineTo(cx, cy - 3); c.moveTo(cx, cy + 3); c.lineTo(cx, cy + 10); c.stroke();
-};
+}
 sg.overlay = (c, P, s) => {                           // detector rings (from the Virtual detector step)
   const det = detFromStep(); if (!det || !info || info.sig_n !== 2) return;
   const [x, y] = P(det.cx + 0.5, det.cy + 0.5);
@@ -437,6 +457,7 @@ sg.overlay = (c, P, s) => {                           // detector rings (from th
 };
 // probe: click / drag in the real-space image
 rs.onTool = (phase, ix, iy) => {
+  if ($('lpOn').checked) return lineTool(phase, ix, iy);
   if (!info || !info.sig_n) return;
   const x = Math.min(info.nx - 1, Math.max(0, Math.floor(ix))), y = Math.min(info.ny - 1, Math.max(0, Math.floor(iy)));
   if (x === probe.x && y === probe.y) return;
@@ -449,6 +470,54 @@ rs.onHover = (ix, iy) => {
   const [sy, sx] = info.scale, [uy, ux] = info.units, X = Math.floor(ix), Y = Math.floor(iy);
   $('rsStat').textContent = `x=${X} y=${Y}  value=${sig(v, 6)}  (${sig(X * sx)} ${ux}, ${sig(Y * sy)} ${uy})  zoom ${rs.scale.toFixed(2)}×` + (info.sig_n ? `   probe (${probe.x}, ${probe.y})` : '');
 };
+// ---- line profile: drag a line on the image; intensity (bilinear, averaged over the width) is plotted against distance
+const lp = new Plot1D($('lp'));
+let line = null;                                       // {x0, y0, x1, y1} in image coordinates (pixel i spans [i, i+1))
+function lineTool(phase, ix, iy) {
+  if (phase === 'down') line = { x0: ix, y0: iy, x1: ix, y1: iy };
+  else if (line) { line.x1 = ix; line.y1 = iy; }
+  updateProfile(); rs.draw();
+}
+function lineOverlay(c, P) {
+  if (!line || !rs.data) return;
+  const [a, b] = P(line.x0, line.y0), [d, e] = P(line.x1, line.y1);
+  c.beginPath(); c.moveTo(a, b); c.lineTo(d, e);
+  c.lineWidth = 3; c.strokeStyle = '#000a'; c.stroke(); c.lineWidth = 1.2; c.strokeStyle = '#f5d'; c.stroke();
+  for (const [x, y] of [[a, b], [d, e]]) { c.beginPath(); c.arc(x, y, 3, 0, 2 * Math.PI); c.fillStyle = '#f5d'; c.fill(); }
+}
+function bilinear(x, y) {                              // value at continuous image coords, edges clamped
+  const w = rs.w, h = rs.h, u = Math.min(w - 1, Math.max(0, x - 0.5)), v = Math.min(h - 1, Math.max(0, y - 0.5));
+  const i = Math.min(w - 2, Math.floor(u)), j = Math.min(h - 2, Math.floor(v)), fx = u - i, fy = v - j, d = rs.data;
+  if (w < 2 || h < 2) return d[Math.round(v) * w + Math.round(u)];
+  return d[j*w+i] * (1-fx) * (1-fy) + d[j*w+i+1] * fx * (1-fy) + d[(j+1)*w+i] * (1-fx) * fy + d[(j+1)*w+i+1] * fx * fy;
+}
+let lpData = null;
+function updateProfile() {
+  if (!line || !rs.data || !info) { lpData = null; lp.y = null; lp.draw(); return; }
+  const [sy, sx] = info.scale, dx = line.x1 - line.x0, dy = line.y1 - line.y0, lenPx = Math.hypot(dx, dy);
+  const n = Math.max(2, Math.ceil(lenPx) + 1), W = Math.max(1, Math.round(+$('lpW').value || 1));
+  const nx = lenPx ? -dy / lenPx : 0, ny = lenPx ? dx / lenPx : 1, y = new Float32Array(n);   // unit normal for the width
+  for (let k = 0; k < n; k++) {
+    const f = k / (n - 1), px = line.x0 + dx * f, py = line.y0 + dy * f; let acc = 0;
+    for (let q = 0; q < W; q++) { const o = q - (W - 1) / 2; acc += bilinear(px + nx * o, py + ny * o); }
+    y[k] = acc / W;
+  }
+  const len = Math.hypot(dx * sx, dy * sy), unit = rs.unit || 'px';
+  lpData = { y, step: len / (n - 1), unit };
+  lp.log = false; lp.setData(y, 0, len / (n - 1), unit);
+  $('lpNote').textContent = `length ${sig(len)} ${unit} (${lenPx.toFixed(1)} px), width ${W} px, ${n} samples`;
+}
+$('lpW').onchange = updateProfile;
+$('lpOn').onchange = () => { rs.canvas.style.cursor = $('lpOn').checked ? 'crosshair' : ''; };
+$('lpClear').onclick = () => { line = null; updateProfile(); rs.draw(); };
+$('lpCsv').onclick = () => {
+  if (!lpData) return;
+  const rows = ['distance_' + lpData.unit + ',intensity', ...Array.from(lpData.y, (v, k) => `${k * lpData.step},${v}`)];
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([rows.join('\n')], { type: 'text/csv' })), download: 'line_profile.csv' });
+  a.click(); URL.revokeObjectURL(a.href);
+};
+const _setData = rs.setData.bind(rs);
+rs.setData = (...a) => { const r = _setData(...a); updateProfile(); return r; };   // follow frame / pipeline changes
 // diffraction detector rings: drag inside to move, near a ring to resize (edits the Virtual detector step)
 let grab = null;
 sg.onTool = (phase, ix, iy) => {
@@ -498,7 +567,28 @@ function defaultStepParams(o) {
 function editStep(t, patch) { Object.assign(t.params, patch); renderSteps(); pushPipeline(); syncOverlays(); }
 $('which').onchange = $('avgR').onchange = () => { rs.draw(); loadSig(); };
 $('sgLog').onchange = () => { sg.log = sp.log = $('sgLog').checked; sg.remap(); sp.draw(); };
-$('cmap').onchange = () => { rs.cmap = sg.cmap = $('cmap').value; rs.remap(); sg.remap(); };
+let CMAP_GROUPS = [];
+const cmapCounts = () => { try { return JSON.parse(localStorage.getItem('cmapCounts') || '{}'); } catch (e) { return {}; } };
+function buildCmapSelect(cur) {   // "Frequently used" (top 5 by use count, kept in localStorage) above the full lists
+  const sel = $('cmap'), c = cmapCounts();
+  const top = Object.keys(c).filter(n => c[n] > 0).sort((a, b) => c[b] - c[a]).slice(0, 5);
+  sel.innerHTML = '';
+  const add = (label, names) => { if (!names.length) return; const og = document.createElement('optgroup'); og.label = label;
+    for (const n of names) og.append(new Option(n, n)); sel.append(og); };
+  add('Frequently used', top);
+  for (const g of CMAP_GROUPS) add(g.group, g.names);
+  sel.value = cur;
+}
+async function useCmap(e) {
+  const base = $('cmap').value;
+  if (!LUTS[base] && !ANCHORS[base]) { const r = await fetch('/api/colormap/' + encodeURIComponent(base)); if (r.ok) LUTS[base] = Uint8ClampedArray.from((await r.json()).lut); }
+  rs.cmap = sg.cmap = base + ($('cmapRev').checked ? '_r' : ''); rs.remap(); sg.remap();
+  if (e && e.target === $('cmap') && CMAP_GROUPS.length) {   // a deliberate pick counts as a use
+    const c = cmapCounts(); c[base] = (c[base] || 0) + 1; localStorage.setItem('cmapCounts', JSON.stringify(c)); buildCmapSelect(base);
+  }
+}
+$('cmap').onchange = $('cmapRev').onchange = useCmap;
+fetch('/api/colormaps').then(r => r.json()).then(j => { CMAP_GROUPS = j.groups; buildCmapSelect($('cmap').value); }).catch(() => {});
 $('sbShow').onchange = () => { rs.draw(); sg.draw(); };
 $('fit').onclick = () => { rs.fit(); sg.fit(); };
 $('frame').oninput = e => { $('frameLbl').textContent = e.target.value; loadRS(); loadSig(); };
@@ -581,7 +671,6 @@ const nsigBefore = k => {       // number of signal axes entering step k
   for (let j = k - 1; j >= 0; j--) if (steps[j].enabled && stepStatus[j] && stepStatus[j].state === 'done') return stepStatus[j].n_sig;
   return info ? info.raw_n_sig : 0;
 };
-const GROUPS = { nav: 'Real space', sig: 'Signal axes', reduce: 'Reduce signal to image', full: 'Whole dataset', dataset: 'Whole dataset' };
 async function fillOps() {
   await opsReady;
   const n = nsigBefore(insertAt()), box = $('addOp');
@@ -606,12 +695,12 @@ async function restorePipeline(j) {
 }
 $('addOp').onchange = e => {
   const o = opByName(e.target.value); e.target.value = ''; if (!o || !origInfo) return;
-  steps.splice(insertAt(), 0, { op: o.name, params: defaultStepParams(o), enabled: true, open: true });
+  steps.splice(insertAt(), 0, { op: o.name, params: defaultStepParams(o), enabled: true, open: true, map: false });
   renderSteps(); pushPipeline(); syncOverlays();
 };
 const canLocal = o => !!o && (o.local === true);
 function effMap() {                                   // mapped steps form a prefix; steps that cannot run locally are always mapped
-  const e = steps.map(s => { const o = opByName(s.op); return !(info && info.raw_n_sig > 0) || !canLocal(o) || s.map !== false; });
+  const e = steps.map(s => { const o = opByName(s.op); return !(info && info.raw_n_sig > 0) || !canLocal(o) || s.map === true; });
   for (let k = e.length - 2; k >= 0; k--) e[k] = e[k] || e[k + 1];
   return e;
 }
@@ -659,10 +748,21 @@ function renderSteps() {
           inp = Object.assign(document.createElement('input'), { type: 'text', value: s.params[p.name] ?? '' });
           inp.onchange = () => { s.params[p.name] = inp.value; pushPipeline(); };
         } else {
-          inp = Object.assign(document.createElement('input'), { type: 'number', value: s.params[p.name], step: p.type === 'int' ? 1 : 'any' });
-          if (p.min !== undefined) inp.min = p.min;
-          if (p.max !== undefined) inp.max = p.max;
-          inp.oninput = () => { if (inp.value !== '') { s.params[p.name] = +inp.value; pushPipeline(); } };
+          const num = Object.assign(document.createElement('input'), { type: 'number', value: s.params[p.name], step: p.type === 'int' ? 1 : 'any' });
+          if (p.min !== undefined) num.min = p.min;
+          if (p.max !== undefined) num.max = p.max;
+          const rg = sliderRange(p, +s.params[p.name]);
+          const sl = Object.assign(document.createElement('input'), { type: 'range', min: rg[0], max: rg[1], value: s.params[p.name],
+            step: p.type === 'int' ? 1 : niceStep((rg[1] - rg[0]) / 500) });
+          sl.title = 'Drag to adjust; type a value in the box for anything outside this range';
+          sl.oninput = () => { num.value = sl.value; s.params[p.name] = +sl.value; pushPipeline(); };
+          num.oninput = () => {
+            if (num.value === '') return;
+            const v = +num.value; s.params[p.name] = v; pushPipeline();
+            if (v < +sl.min || v > +sl.max) { const r2 = sliderRange(p, v); sl.min = r2[0]; sl.max = r2[1]; }   // typed outside: widen the bar
+            sl.value = v;
+          };
+          inp = document.createElement('div'); inp.className = 'sl'; inp.append(sl, num);
         }
         bd.append(lab, inp);
       }
@@ -672,6 +772,15 @@ function renderSteps() {
     box.append(card);
   });
   paintStatus();
+}
+function niceStep(x) { const p = 10 ** Math.floor(Math.log10(x || 1)); return p * (x / p >= 5 ? 5 : x / p >= 2 ? 2 : 1); }
+function sliderRange(p, v) {      // bar range: the declared limits if they are modest, else a soft range around the value
+  const hasMin = p.min !== undefined, hasMax = p.max !== undefined;
+  if (hasMin && hasMax && p.max - p.min <= 1000) return [p.min, p.max];
+  let lo = hasMin ? p.min : Math.min(0, v < 0 ? 2 * v : 0), hi = Math.max(10, 4 * Math.abs(p.default || 0), 2 * Math.abs(v));
+  if (hasMax) hi = Math.min(hi, p.max);
+  if (hi <= lo) hi = lo + 1;
+  return [lo, hi];
 }
 function paintStatus() {
   steps.forEach((s, k) => {
@@ -684,7 +793,7 @@ function pushPipeline() {
   stepStatus = []; paintStatus(); $('runState').textContent = 'Queued…';
   clearTimeout(putTimer);
   putTimer = setTimeout(async () => {
-    const body = JSON.stringify({ steps: steps.map(({ op, params, enabled, keep, map }) => ({ op, params, enabled, keep: !!keep, map: map !== false })) });
+    const body = JSON.stringify({ steps: steps.map(({ op, params, enabled, keep, map }) => ({ op, params, enabled, keep: !!keep, map: map === true })) });
     const r = await fetch(`/api/pipeline/${origInfo.id}`, { method: 'PUT', body });
     if (!r.ok) { $('runState').textContent = (await r.json()).error; return; }
     startPolling();
@@ -727,7 +836,7 @@ $('exportBtn').onclick = async () => {
   if (!info) return saveMsg('Open a dataset first', true);
   if (pollTimer || putTimer && $('runState').textContent === 'Queued…') return saveMsg('Wait for the pipeline to finish', true);
   const inter = $('saveAll').checked ? 'all' : steps.map((s, k) => s.keep && s.enabled ? k : -1).filter(k => k >= 0);
-  const send = overwrite => fetch(`/api/export/${info.id}`, { method: 'POST', body: JSON.stringify({ intermediates: inter, path: $('savePath').value.trim(), overwrite }) });
+  const send = overwrite => fetch(`/api/export/${info.id}`, { method: 'POST', body: JSON.stringify({ intermediates: inter, path: $('savePath').value.trim(), overwrite, cmap: rs.cmap, range: rs.win ? [rs.win.lo, rs.win.hi] : null }) });
   saveMsg('Exporting…');
   let r = await send(false), j = await r.json();
   if (r.status === 409) {
@@ -735,7 +844,7 @@ $('exportBtn').onclick = async () => {
     r = await send(true); j = await r.json();
   }
   if (!r.ok) return saveMsg(j.error, true);
-  $('savePath').value = j.path; $('saveMsg').innerHTML = ''; saveMsg(`Saved to ${j.path} `);
+  $('savePath').value = j.path; $('saveMsg').innerHTML = ''; saveMsg(`Saved to ${j.path}${j.png ? ' and ' + j.png.split(/[\\/]/).pop() : ''} `);
   const a = Object.assign(document.createElement('a'), { href: `/api/export/${info.id}/download`, textContent: '(download copy)' });
   a.style.color = '#8bf'; $('saveMsg').append(a);
 };
