@@ -139,6 +139,47 @@ def load_result(path):
     return out
 
 
+def is_export(path):
+    """True if ``path`` is an HDF5 file written by :func:`save_result` (the viewer's Export)."""
+    import h5py
+    try:
+        with h5py.File(path, "r") as f:
+            return f.attrs.get("format") == EXPORT_FORMAT
+    except Exception:
+        return False
+
+
+def read_export(path, stage="result"):
+    """Read one array out of a viewer export, in the same dict form as :func:`stem_analysis.io.read`.
+
+    stage : "result" (default), "original", or a step number (int) of a saved intermediate.
+
+    Returns ``{"data", "axes", "metadata", "original_metadata", "pipeline", "stage", "source"}``; ``pipeline`` is the
+    list of steps (op / params / enabled / map) that produced the result, ready for ``run_pipeline`` or
+    ``save_pipeline``. Axes come from the original file's metadata when the shapes match; otherwise the last two axes
+    are the (calibrated) image axes and any leading axes are plain samples.
+    """
+    ex = load_result(path)
+    if stage == "result":
+        data, cal = ex["result"], ex["result_calibration"] or ex["calibration"]
+    elif stage == "original":
+        data, cal = ex["original"], ex["calibration"]
+    elif isinstance(stage, (int, np.integer)):
+        if int(stage) not in ex["intermediates"]:
+            raise KeyError(f"step {stage} was not saved in this export; saved steps: {sorted(ex['intermediates'])}")
+        data, cal = ex["intermediates"][int(stage)], ex["result_calibration"] or ex["calibration"]
+    else:
+        raise ValueError("stage must be 'result', 'original' or a step number")
+    axes = ex["axes"]
+    if len(axes) != data.ndim or [a.get("size") for a in axes] != list(data.shape):
+        axes = [{"name": f"axis{i}", "size": int(n), "scale": 1.0, "offset": 0.0, "units": ""} for i, n in enumerate(data.shape)]
+        if cal and data.ndim >= 2:
+            for a, sc, u in zip(axes[-2:], cal["scale"], cal["units"]):
+                a["scale"], a["units"] = float(sc), u
+    return {"data": data, "axes": axes, "metadata": ex["metadata"], "original_metadata": ex["original_metadata"],
+            "pipeline": ex["pipeline"], "stage": stage, "source": ex["attrs"].get("source_path", "")}
+
+
 def save_pipeline(path, steps):
     """Save just the pipeline (steps + parameters) as JSON, to reuse on other datasets."""
     steps = [{"op": s["op"], "params": s.get("params") or {}, "enabled": bool(s.get("enabled", True))} for s in steps]

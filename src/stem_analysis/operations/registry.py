@@ -4,32 +4,36 @@ Register your own step with::
 
     from stem_analysis.operations import operation
 
-    @operation("My filter", category="Custom", scope="nav", per_item=True, sigma=(0, 20))
-    def my_filter(img, sigma: float = 1.0):
+    @operation("My filter", category="Custom", scope="nav", sigma=(0, 20))
+    def my_filter(img, sigma: float = 1.0):          # ONE 2-D image in, one out; the framework loops over the rest
         ...
         return out
 
 The data is a whole spectrum image ``(T, ny, nx, *signal)`` (``*signal`` has 0, 1 or 2 axes). ``scope`` says
-what your function acts on; the framework loops over everything else, in chunks:
+what ONE call of your function acts on (one image, one spectrum / pattern); the framework loops over everything
+else, in chunks, and runs the chunks on a pool of worker threads when a step is mapped over a big dataset.
+Write the single-unit version:
 
 =========  ==============================  ==========================  ====================================
 scope      fn gets                         returns                     use
 =========  ==============================  ==========================  ====================================
-nav        block ``(M, ny, nx)`` (or one    block ``(M, ny2, nx2)``     real-space ops: blur, bin, crop, FFT,
-           2-D image with per_item=True)                               rotate, regional average ...
-sig        block ``(N, *signal)``          block ``(N, *signal2)``     per-spectrum / per-pattern ops
-reduce     block ``(N, *signal)``          ``(N,)`` -> image stack     virtual detector, energy window
+nav        one 2-D image ``(ny, nx)``      one 2-D image               real-space ops: blur, bin, crop, FFT,
+                                                                       rotate, regional average ...
+sig        one spectrum / pattern          one spectrum / pattern      per-spectrum / per-pattern ops
+           ``(*signal)``                   ``(*signal2)``
+reduce     one spectrum / pattern          a number -> image stack     virtual detector, energy window
 full       matrix ``(T*ny*nx, prod(S))``   same-shape matrix            PCA / NMF denoise
 dataset    an ``SIState``                  an ``SIState``              anything else
 =========  ==============================  ==========================  ====================================
 
-Add ``state`` to your signature to get the ``SIState`` (e.g. ``state.center()``). Keyword ranges like
+A function must be pure (result depends only on its input and parameters) and return the same output shape for every
+unit, because units may run on several threads. Add ``state`` to your signature to get the ``SIState`` (e.g. ``state.center()``). Keyword ranges like
 ``sigma=(0, 20)`` set the min/max of that parameter's input. ``calib`` updates axis calibration.
 """
 import inspect
 import typing
 
-OPS = {}  # name -> dict(fn, category, scope, batch, calib, halo, wants_state, params)
+OPS = {}  # name -> dict(fn, category, scope, batch, calib, halo, wants_state, params); batch = internal fast path
 
 
 def _param_schema(fn, limits):
@@ -60,25 +64,27 @@ def _param_schema(fn, limits):
 
 
 SCOPES = ("nav", "sig", "reduce", "full", "dataset")
-_BATCH_DEFAULT = {"nav": True, "sig": True, "reduce": True, "full": True, "dataset": True}
+_BATCH_DEFAULT = {"nav": False, "sig": False, "reduce": False, "full": True, "dataset": True}
 
 
-def operation(name=None, category="Other", *, scope, batch=None, per_item=False, calib=None, halo=None, **limits):
+def operation(name=None, category="Other", *, scope, calib=None, halo=None, _vectorized=None, **limits):
     """Register an analysis step. See the module docstring for the scopes.
 
     scope      nav | sig | reduce | full | dataset (required)
-    batch      fn gets a block of units (default: yes); ``per_item=True`` gives it one unit (e.g. one 2-D image) per call
     calib      None | callable(params, axes, shape_in, shape_out) -> axes  - how the acted axes' calibration changes
     halo       nav ops: real-space pixels read beyond each output pixel, an int or ``callable(**params) -> int``.
                Declaring it lets the viewer preview the step on a patch around the probe. ``sig`` / ``reduce`` are
                per probe position (halo 0); a ``nav`` op without ``halo`` is global.
+
+    ``_vectorized`` is internal: the built-in spectrum / detector operations use it to receive a block of units
+    ``(N, *unit)`` for speed. Operations you write are always per unit.
     """
     if scope not in SCOPES:
         raise ValueError(f"unknown scope {scope!r}; use one of {SCOPES}")
 
     def deco(fn):
         n = name or fn.__name__.replace("_", " ").capitalize()
-        OPS[n] = dict(fn=fn, category=category, scope=scope, batch=(False if per_item else (batch if batch is not None else _BATCH_DEFAULT[scope])),
+        OPS[n] = dict(fn=fn, category=category, scope=scope, batch=(_vectorized if _vectorized is not None else _BATCH_DEFAULT[scope]),
                       calib=calib, halo=halo, wants_state="state" in inspect.signature(fn).parameters,
                       params=_param_schema(fn, limits))
         return fn

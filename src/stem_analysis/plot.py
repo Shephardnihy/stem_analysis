@@ -11,7 +11,7 @@ NATURE_STYLE = str(Path(__file__).with_name("nature.mplstyle"))
 
 # Active
 def PlotImage(fig, image, dr, norm = 'linear', cmap = 'gray', vmin= None,  vmax = None, interpolation = 'none', unit = 'nm', dimension = 'real-space', sbar_length = None,
-              sbar_orientation = 'auto', sbar_space = 0.1, sbar_pad = 0.015, sbar_height = 0.015, fontsize = None):
+              sbar_orientation = 'auto', sbar_space = 0.1, sbar_pad = 0.015, sbar_height = 0.015, fontsize = None, show = True):
     """
     Plotting 2D image with scalebar
 
@@ -61,6 +61,10 @@ def PlotImage(fig, image, dr, norm = 'linear', cmap = 'gray', vmin= None,  vmax 
         or width (vertical). Default is 0.015.
     fontsize : float, optional
         Label font size. Default is None, which uses the nature.mplstyle size.
+    show : bool, optional
+        Call ``plt.show()`` at the end (default True). Pass False to draw
+        without displaying, e.g. on a ``matplotlib.figure.Figure`` that is
+        saved to a file.
 
     Returns
     -------
@@ -157,7 +161,8 @@ def PlotImage(fig, image, dr, norm = 'linear', cmap = 'gray', vmin= None,  vmax 
         ))
         fig.text(s = label, transform = fig.transFigure, fontsize = fontsize, **text_kw)
 
-    plt.show()
+    if show:
+        plt.show()
     return fig_ax
 
 
